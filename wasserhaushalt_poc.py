@@ -97,6 +97,13 @@ def _parse_nlwkn_zeit(val):
     return pd.to_datetime(s, errors="coerce")
 
 
+# Offizielle Hauptwerte (Mittelwasser in cm) als Fallback, falls die API das Feld nicht liefert
+OFFIZIELLES_MW_FALLBACK = {
+    472: 55.0,  # Ilme - Pegel Oldendorf (NLWKN Hauptwerte 2015-2024: MW = 55 cm)
+    400: None,  # Leine - Pegel Leineturm (kein offizielles MW hinterlegt -> nutzt 30d-Mittel)
+}
+
+
 def lade_nlwkn_pegel_30d(pegel_id: int, pat_id: int = 1) -> dict:
     host = "https://" + "bis" + ".azure-api.net/PegelonlinePublic/REST/"
     key = "?key=9dc05f4e3b4a43a9988d747825b39f43"
@@ -113,7 +120,18 @@ def lade_nlwkn_pegel_30d(pegel_id: int, pat_id: int = 1) -> dict:
                 break
 
         aktuell_stamm = spur_info.get("AktuellerMesswert")
-        mw_offiziell = spur_info.get("StatistikMittelwasser")
+        mw_api = spur_info.get("StatistikMittelwasser")
+        if mw_api is not None and float(mw_api) > 0:
+            mw_offiziell = float(mw_api)
+            mw_quelle = "API"
+        elif OFFIZIELLES_MW_FALLBACK.get(pegel_id) is not None:
+            mw_offiziell = float(OFFIZIELLES_MW_FALLBACK[pegel_id])
+            mw_quelle = "Fallback"
+        else:
+            mw_offiziell = None
+            mw_quelle = "30d-Schnitt"
+
+
         zeit_stamm = _parse_nlwkn_zeit(spur_info.get("AktuellerMesswert_Zeitpunkt")) if spur_info.get("AktuellerMesswert_Zeitpunkt") else pd.Timestamp.now()
 
         # 2. 30-Tage-Zeitreihe ("Pegelstaende") abrufen
@@ -157,7 +175,8 @@ def lade_nlwkn_pegel_30d(pegel_id: int, pat_id: int = 1) -> dict:
 
             mittel_text = f"{abs(diff_mittel):.0f} cm {'über' if diff_mittel >= 0 else 'unter'} {mittel_label} ({mittel_30d:.0f} cm)"
             zeit_str = zeit_stamm.strftime("%d.%m.%Y %H:%M")
-            print(f"   -> Pegel {pegel_id}: {len(df_p)} Stundenwerte | aktuell {aktuell:.0f} cm | {mittel_label}: {mittel_30d:.0f} cm")
+            print(f"   -> Pegel {pegel_id}: {len(df_p)} Stundenwerte | aktuell {aktuell:.0f} cm | {mittel_label} [{mw_quelle}]: {mittel_30d:.0f} cm")
+
             return {"wert": f"{aktuell:.0f} cm", "mittel_text": mittel_text, "mittel_30d": mittel_30d, "trend": trend_str, "zeit": zeit_str, "df": df_p}
 
         # Fallback falls keine Zeitreihe, aber Stammdaten-Livewert vorhanden
@@ -178,17 +197,18 @@ def bewerte_boden_und_regen(vorregen_14d: float, tagesregen: float) -> dict:
         return {"status": "Starkregen auf trockenen Boden", "farbe": "#d97706", "prozent": prozent,
                 "text": "Verkrusteter Boden: Regen fließt kurzzeitig oberflächlich ab, speichert aber kaum."}
     elif vorregen_14d < 15:
-        return {"status": "Trocken / Verkrustungsrisiko", "farbe": "#eab308", "prozent": prozent,
+        return {"status": "Trocken / Verkrustungsrisiko", "farbe": "#dc2626", "prozent": prozent,
                 "text": "Niedrigwasser-Tendenz. Leichter Regen versickert; bei Starkregen schneller Abfluss."}
     elif tagesregen >= 20:
-        return {"status": "Akuter Starkregen-Impuls", "farbe": "#dc2626", "prozent": prozent,
+        return {"status": "Akuter Starkregen-Impuls", "farbe": "#2563eb", "prozent": prozent,
                 "text": "Hohe Regenintensität führt zu raschem Pegel- und Frischwasseranstieg."}
     elif vorregen_14d <= 45:
         return {"status": "Ausgeglichen / Aufnahmefähig", "farbe": "#16a34a", "prozent": prozent,
                 "text": "Normaler Wasserhaushalt. Böden sind feucht und puffern Niederschläge gut ab."}
     else:
-        return {"status": "Hohe Bodensättigung", "farbe": "#dc2626", "prozent": prozent,
+        return {"status": "Hohe Bodensättigung", "farbe": "#2563eb", "prozent": prozent,
                 "text": "Böden stark gesättigt: neuer Regen fließt rasch und anhaltend in die Gewässer ab."}
+
 
 def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: dict) -> str:
     """Erzeugt immer ein 2-zeiliges 30-Tage-Diagramm: Oben Regen, unten Pegelverlauf."""
@@ -210,22 +230,35 @@ def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: di
     )
 
     df_p = pegel_info["df"]
+    y_range = None
+
     if not df_p.empty:
+        ref_wert = pegel_info["mittel_30d"]
+        ref_name = "Offizielles MW" if "offizielles" in pegel_info["mittel_text"] else "30d-Mittel"
+
+        # Y-Achse dynamisch zuschneiden: 10 cm unter Minimum bis 15 cm über Maximum
+        werte_alle = list(df_p["wert_cm"])
+        if ref_wert is not None:
+            werte_alle.append(ref_wert)
+        y_min = max(0, min(werte_alle) - 10)
+        y_max = max(werte_alle) + 15
+        y_range = [y_min, y_max]
+
         fig.add_trace(
             go.Scatter(x=df_p["zeit"], y=df_p["wert_cm"], name="Pegel (cm)",
-                       line=dict(color="#0d9488", width=2), fill="tozeroy", fillcolor="rgba(13,148,136,0.12)"),
+                       line=dict(color="#0d9488", width=2.5)),
             row=2, col=1
         )
-        if pegel_info["mittel_30d"] is not None:
+        if ref_wert is not None:
             fig.add_hline(
-                y=pegel_info["mittel_30d"], line_dash="dash", line_color="#64748b",
-                annotation_text=f"30d-Mittel ({pegel_info['mittel_30d']:.0f} cm)",
+                y=ref_wert, line_dash="dash", line_color="#64748b",
+                annotation_text=f"{ref_name} ({ref_wert:.0f} cm)",
                 annotation_position="top left", row=2, col=1
             )
 
     fig.update_yaxes(title_text="Regen (mm)", row=1, col=1, secondary_y=False)
     fig.update_yaxes(title_text="14d-Summe (mm)", row=1, col=1, secondary_y=True)
-    fig.update_yaxes(title_text="Pegel (cm)", range=[20, None], autorange="max", row=2, col=1)
+    fig.update_yaxes(title_text="Pegel (cm)", range=y_range, row=2, col=1)
     fig.update_layout(
         height=440,
         margin=dict(l=50, r=50, t=50, b=25),
@@ -233,6 +266,7 @@ def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: di
         legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0)
     )
     return fig.to_html(full_html=False, include_plotlyjs="cdn")
+
 
 
 print("1. Lade DWD-Niederschlag & Verdunstung...")
@@ -250,7 +284,7 @@ df_eb_30 = df_eb_all.tail(30).copy()
 df_sol_30 = df_sol_all.tail(30).copy()
 
 print("2. Lade 30-Tage-Pegelverläufe vom NLWKN...")
-pegel_ilme = lade_nlwkn_pegel_30d(472, pat_id=1)   # Oldendorf Wasserstand (cm)
+pegel_ilme = lade_nlwkn_pegel_30d   (472, pat_id=1)   # Oldendorf Wasserstand (cm)
 pegel_leine = lade_nlwkn_pegel_30d(400, pat_id=1)  # Leineturm Wasserstand (cm)
 pegel_salz = lade_nlwkn_pegel_30d(639, pat_id=2)   # Salzderhelden Durchfluss (m³/s)
 
@@ -366,12 +400,17 @@ fertiges_html = karten_html.replace("<body>", "<body>\n" + seite_inhalt, 1)
 fertiges_html = fertiges_html.replace("height:100.0%;", "height:420px;max-width:1280px;margin:0 auto 30px auto;border-radius:8px;border:1px solid #cbd5e1;")
 
 ausgabe_datei = os.path.abspath("index.html")
-with open(ausgabe_datei, "w", encoding="utf-8") as f:
-    f.write(fertiges_html)
+    print(f"Fertig! '{ausgabe}' wurde erfolgreich erstellt.")
 
-print(f"4. Fertig! Neues Dashboard gespeichert unter: {ausgabe_datei}")
-os.chdir(os.path.dirname(ausgabe_datei))
-server = HTTPServer(("127.0.0.1", 8000), SimpleHTTPRequestHandler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-webbrowser.open("http://" + "127.0.0.1" + ":8000/index.html")
-input("Enter drücken zum Beenden...")
+    # Lokale Vorschau nur starten, wenn wir NICHT auf GitHub Actions laufen
+    if not os.environ.get("GITHUB_ACTIONS"):
+        import http.server, socketserver, threading, webbrowser
+        port = 8765
+        handler = http.server.SimpleHTTPRequestHandler
+        httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url_lokal = f"http://127.0.0.1:{port}/{ausgabe}"
+        print(f"Öffne Dashboard unter {url_lokal} ...")
+        webbrowser.open(url_lokal)
+        input("Drücke Enter im Terminal, um den lokalen Vorschau-Server zu beenden...\n")
+        httpd.shutdown()
