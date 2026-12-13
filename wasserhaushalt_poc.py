@@ -12,30 +12,69 @@ from plotly.subplots import make_subplots
 
 
 def lade_dwd_tagesregen(station_id: str) -> pd.DataFrame:
-    """Lädt aktuelle Tageswerte direkt vom DWD Open Data Server."""
     basis = "https://" + "opendata" + ".dwd.de/climate_environment/CDC/observations_germany/climate/daily/more_precip/recent/"
     url = basis + f"tageswerte_RR_{station_id}_akt.zip"
     resp = requests.get(url, timeout=20)
     resp.raise_for_status()
-
     with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
         produkt_datei = next(f for f in zf.namelist() if f.startswith("produkt_nieder_tag_"))
         with zf.open(produkt_datei) as f:
             df = pd.read_csv(f, sep=";", skipinitialspace=True)
-
     df["date"] = pd.to_datetime(df["MESS_DATUM"].astype(str), format="%Y%m%d")
     df["regen_mm"] = pd.to_numeric(df["RS"], errors="coerce")
-    df = df[df["regen_mm"] >= 0][["date", "regen_mm"]].sort_values("date")
-    return df
+    return df[df["regen_mm"] >= 0][["date", "regen_mm"]].sort_values("date")
+
+
+def lade_dwd_verdunstung(station_id: str = "03348") -> pd.DataFrame:
+    basis = "https://" + "opendata" + ".dwd.de/climate_environment/CDC/derived_germany/soil/daily/recent/"
+    url = basis + f"derived_germany_soil_daily_recent_{station_id}.txt.gz"
+    try:
+        df = pd.read_csv(url, sep=";", compression="gzip", skipinitialspace=True)
+        df["date"] = pd.to_datetime(df["Datum"].astype(str), format="%Y%m%d")
+        spalte = next(c for c in df.columns if "VPGB" in c.upper() or "VPGH" in c.upper())
+        df["verdunstung_mm"] = pd.to_numeric(df[spalte], errors="coerce")
+        return df[df["verdunstung_mm"] >= 0][["date", "verdunstung_mm"]].sort_values("date")
+    except Exception:
+        return pd.DataFrame(columns=["date", "verdunstung_mm"])
+
+
+def berechne_quellenspeicher(df_regen: pd.DataFrame, df_verdunstung: pd.DataFrame) -> dict:
+    """Berechnet den 3-Monats-Trend (Regen minus Verdunstung) für den Grundwasser-Basisabfluss."""
+    df_90 = df_regen.tail(90).copy()
+    if not df_verdunstung.empty:
+        df_90 = pd.merge(df_90, df_verdunstung, on="date", how="left")
+    else:
+        df_90["verdunstung_mm"] = float("nan")
+
+    monats_etp = {1: 0.4, 2: 0.7, 3: 1.4, 4: 2.4, 5: 3.3, 6: 3.8, 7: 3.9, 8: 3.4, 9: 2.2, 10: 1.2, 11: 0.5, 12: 0.3}
+    df_90["etp_eff"] = df_90.apply(
+        lambda r: r["verdunstung_mm"] if pd.notna(r["verdunstung_mm"]) else monats_etp[r["date"].month], axis=1
+    )
+    bilanz = float((df_90["regen_mm"] - df_90["etp_eff"]).sum())
+
+    if bilanz < -60:
+        return {"titel": f"Stark sinkend ({bilanz:+.0f} mm)", "farbe": "#dc2626",
+                "text": "Mehr Verdunstung als Regen in 90 Tagen: Basisabfluss niedrig, Frischwasserzufluss wichtig."}
+    elif bilanz < 0:
+        return {"titel": f"Leicht sinkend ({bilanz:+.0f} mm)", "farbe": "#d97706",
+                "text": "Leichtes Defizit über 3 Monate: Grundwasserspeicher gibt langsam nach."}
+    elif bilanz <= 80:
+        return {"titel": f"Ausgeglichen ({bilanz:+.0f} mm)", "farbe": "#16a34a",
+                "text": "Ausgeglichene 3-Monats-Bilanz: stabiler Grundwasser-Basisabfluss."}
+    else:
+        return {"titel": f"Auffüllung aktiv ({bilanz:+.0f} mm)", "farbe": "#2563eb",
+                "text": "Deutlicher Regenüberschuss über 3 Monate: Grundwasserspeicher füllt sich auf."}
 
 
 def _finde_messwerte(obj):
-    """Sucht rekursiv in der NLWKN-JSON-Antwort nach der Messwert-Liste."""
-    if isinstance(obj, list) and len(obj) > 0:
+    """Sucht in der NLWKN-JSON-Antwort gezielt nach der Zeitreihe (muss Wert UND Datum enthalten)."""
+    if isinstance(obj, list) and len(obj) > 5:
         erstes = next(iter(obj))
         if isinstance(erstes, dict):
             keys_lower = [k.lower() for k in erstes.keys()]
-            if "wert" in keys_lower or "value" in keys_lower:
+            hat_wert = any(k in keys_lower for k in ("wert", "value"))
+            hat_zeit = any(k in keys_lower for k in ("datum", "zeitpunkt", "timestamp", "zeit"))
+            if hat_wert and hat_zeit:
                 return obj
     if isinstance(obj, dict):
         for v in obj.values():
@@ -50,200 +89,289 @@ def _finde_messwerte(obj):
     return []
 
 
-def lade_nlwkn_pegel(pegel_id: int) -> dict:
-    """Ruft den aktuellen Wasserstand vom NLWKN Pegelonline-Webservice (Niedersachsen) ab."""
-    host = "https://" + "bis" + ".azure-api.net/PegelonlinePublic/REST/"
-    pfad = f"station/{pegel_id}/datenspuren/parameter/1/tage/2"
-    key = "?key=9dc05f4e3b4a43a9988d747825b39f43"
-    url = host + pfad + key
+def _parse_nlwkn_zeit(val):
+    s = str(val)
+    if "/Date(" in s:
+        ms = int(s.split("(")[1].split(")")[0].split("+")[0].split("-")[0])
+        return pd.to_datetime(ms, unit="ms", utc=True).tz_convert("Europe/Berlin").tz_localize(None)
+    return pd.to_datetime(s, errors="coerce")
 
+
+def lade_nlwkn_pegel_30d(pegel_id: int, pat_id: int = 1) -> dict:
+    host = "https://" + "bis" + ".azure-api.net/PegelonlinePublic/REST/"
+    key = "?key=9dc05f4e3b4a43a9988d747825b39f43"
     try:
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        daten = resp.json()
-        werte = _finde_messwerte(daten)
+        # 1. Stammdaten & aktuellen Live-Wert + DAS_ID holen
+        st_resp = requests.get(host + "stammdaten/stationen/All" + key, timeout=20).json()
+        stationen = st_resp.get("getStammdatenResult", [])
+        station = next((s for s in stationen if s.get("STA_ID") == pegel_id), {})
+
+        spur_info = {}
+        for p in station.get("Parameter", []):
+            if p.get("PAT_ID") == pat_id and p.get("Datenspuren"):
+                spur_info = next(iter(p["Datenspuren"]))
+                break
+
+        aktuell_stamm = spur_info.get("AktuellerMesswert")
+        mw_offiziell = spur_info.get("StatistikMittelwasser")
+        zeit_stamm = _parse_nlwkn_zeit(spur_info.get("AktuellerMesswert_Zeitpunkt")) if spur_info.get("AktuellerMesswert_Zeitpunkt") else pd.Timestamp.now()
+
+        # 2. 30-Tage-Zeitreihe ("Pegelstaende") abrufen
+        ts_url = host + f"station/{pegel_id}/datenspuren/parameter/{pat_id}/tage/-30" + key
+        ts_resp = requests.get(ts_url, timeout=20).json()
+        res = ts_resp.get("getPegelDatenspurenResult", {})
+
+        werte = []
+        for p in res.get("Parameter", []):
+            for ds in p.get("Datenspuren", []):
+                if ds.get("Pegelstaende"):
+                    werte = ds["Pegelstaende"]
+                    break
 
         if werte:
-            letzter = werte[-1]
-            vorher = next(iter(werte))
-            # Schlüssel unabhängig von Groß-/Kleinschreibung finden
-            wert_key = next(k for k in letzter.keys() if k.lower() in ("wert", "value"))
-            zeit_key = next((k for k in letzter.keys() if k.lower() in ("datum", "zeitpunkt", "timestamp", "zeit")), None)
+            erstes = next(iter(werte))
+            wert_key = next(k for k in erstes.keys() if k.lower() in ("wert", "value"))
+            zeit_key = next(k for k in erstes.keys() if k.lower() in ("datum", "zeitpunkt", "timestamp", "zeit"))
 
-            wert = float(letzter[wert_key])
-            diff = wert - float(vorher[wert_key])
-            zeit_raw = letzter[zeit_key] if zeit_key else ""
-            zeit = pd.to_datetime(zeit_raw).strftime("%d.%m.%Y %H:%M Uhr") if zeit_raw else "aktuell"
-            trend = f"+{diff:.0f} cm" if diff > 0 else f"{diff:.0f} cm"
-            print(f"   -> Pegel {pegel_id}: {wert:.0f} cm (48h: {trend}, {zeit})")
-            return {"wert": f"{wert:.0f} cm", "trend": trend, "zeit": zeit, "daten": werte}
-        else:
-            # Falls die Liste leer ist (z. B. Station liefert keinen Parameter 1), Struktur anzeigen
-            print(f"   [Info] Pegel {pegel_id} Inhalt: {str(daten)[:220]}")
+            df_p = pd.DataFrame(werte)
+            df_p["wert_cm"] = pd.to_numeric(df_p[wert_key], errors="coerce")
+            df_p["zeit"] = df_p[zeit_key].apply(_parse_nlwkn_zeit)
+            df_p = df_p[(df_p["wert_cm"] > -50) & (df_p["wert_cm"] < 800)].dropna(subset=["zeit"]).sort_values("zeit")
+            df_p = df_p.set_index("zeit")[["wert_cm"]].resample("1h").mean().dropna().reset_index()
+
+            aktuell = float(aktuell_stamm) if aktuell_stamm is not None and aktuell_stamm > -50 else float(df_p["wert_cm"].iloc[-1])
+            mittel_30d = float(mw_offiziell) if mw_offiziell is not None and mw_offiziell > 0 else float(df_p["wert_cm"].mean())
+            mittel_label = "offizielles Mittelwasser (MW)" if (mw_offiziell is not None and mw_offiziell > 0) else "30d-Mittel"
+            diff_mittel = aktuell - mittel_30d
+
+            vor_24h = df_p[df_p["zeit"] <= df_p["zeit"].max() - pd.Timedelta(hours=24)]
+            wert_24h = float(vor_24h["wert_cm"].iloc[-1]) if not vor_24h.empty else float(df_p["wert_cm"].iloc[0])
+            diff_24h = aktuell - wert_24h
+
+            if diff_24h >= 2:
+                trend_str = f"&#8599; steigend ({diff_24h:+.0f} cm / 24h)"
+            elif diff_24h <= -2:
+                trend_str = f"&#8600; fallend ({diff_24h:+.0f} cm / 24h)"
+            else:
+                trend_str = "&#8594; gleichbleibend (24h)"
+
+            mittel_text = f"{abs(diff_mittel):.0f} cm {'über' if diff_mittel >= 0 else 'unter'} {mittel_label} ({mittel_30d:.0f} cm)"
+            zeit_str = zeit_stamm.strftime("%d.%m.%Y %H:%M")
+            print(f"   -> Pegel {pegel_id}: {len(df_p)} Stundenwerte | aktuell {aktuell:.0f} cm | {mittel_label}: {mittel_30d:.0f} cm")
+            return {"wert": f"{aktuell:.0f} cm", "mittel_text": mittel_text, "mittel_30d": mittel_30d, "trend": trend_str, "zeit": zeit_str, "df": df_p}
+
+        # Fallback falls keine Zeitreihe, aber Stammdaten-Livewert vorhanden
+        if aktuell_stamm is not None and aktuell_stamm > -50:
+            einheit = spur_info.get("ParameterEinheit", "cm")
+            return {"wert": f"{aktuell_stamm:.1f} {einheit}" if einheit == "m³/s" else f"{aktuell_stamm:.0f} {einheit}",
+                    "mittel_text": "Live-Messwert NLWKN", "mittel_30d": None, "trend": spur_info.get("VeraenderungMesswert_Text", ""),
+                    "zeit": zeit_stamm.strftime("%d.%m.%Y %H:%M"), "df": pd.DataFrame()}
+
     except Exception as e:
-        print(f"   [Hinweis] NLWKN-Pegel {pegel_id} aktuell nicht erreichbar: {e}")
-    return {"wert": "k. A.", "trend": "-", "zeit": "aktuell nicht abrufbar", "daten": []}
+        print(f"   [Hinweis] NLWKN-Pegel {pegel_id}: {e}")
+    return {"wert": "k. A.", "mittel_text": "keine Vergleichsdaten", "mittel_30d": None, "trend": "-", "zeit": "nicht abrufbar", "df": pd.DataFrame()}
 
 
+def bewerte_boden_und_regen(vorregen_14d: float, tagesregen: float) -> dict:
+    prozent = min(100, max(3, int((vorregen_14d / 60.0) * 100)))
+    if vorregen_14d < 15 and tagesregen >= 15:
+        return {"status": "Starkregen auf trockenen Boden", "farbe": "#d97706", "prozent": prozent,
+                "text": "Verkrusteter Boden: Regen fließt kurzzeitig oberflächlich ab, speichert aber kaum."}
+    elif vorregen_14d < 15:
+        return {"status": "Trocken / Verkrustungsrisiko", "farbe": "#eab308", "prozent": prozent,
+                "text": "Niedrigwasser-Tendenz. Leichter Regen versickert; bei Starkregen schneller Abfluss."}
+    elif tagesregen >= 20:
+        return {"status": "Akuter Starkregen-Impuls", "farbe": "#dc2626", "prozent": prozent,
+                "text": "Hohe Regenintensität führt zu raschem Pegel- und Frischwasseranstieg."}
+    elif vorregen_14d <= 45:
+        return {"status": "Ausgeglichen / Aufnahmefähig", "farbe": "#16a34a", "prozent": prozent,
+                "text": "Normaler Wasserhaushalt. Böden sind feucht und puffern Niederschläge gut ab."}
+    else:
+        return {"status": "Hohe Bodensättigung", "farbe": "#dc2626", "prozent": prozent,
+                "text": "Böden stark gesättigt: neuer Regen fließt rasch und anhaltend in die Gewässer ab."}
 
-def erstelle_regen_chart(df: pd.DataFrame, titel: str) -> str:
-    """Erzeugt ein kompaktes Plotly-Niederschlagsdiagramm als HTML."""
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
+def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: dict) -> str:
+    """Erzeugt immer ein 2-zeiliges 30-Tage-Diagramm: Oben Regen, unten Pegelverlauf."""
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True,
+        row_heights=[0.48, 0.52], vertical_spacing=0.14,
+        specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
+        subplot_titles=("Niederschlag & Bodensättigung (30 Tage)", "Wasserstand / Pegelverlauf (30 Tage)")
+    )
+
     fig.add_trace(
-        go.Bar(x=df["date"], y=df["regen_mm"], name="Regen/Tag (mm)", marker_color="#3b82f6"),
-        secondary_y=False
+        go.Bar(x=df_regen_30d["date"], y=df_regen_30d["regen_mm"], name="Tagesregen (mm)", marker_color="#60a5fa"),
+        row=1, col=1, secondary_y=False
     )
     fig.add_trace(
-        go.Scatter(x=df["date"], y=df["vorregen_14d"], name="14-Tage-Summe (mm)",
-                   line=dict(color="#1e3a8a", width=2)),
-        secondary_y=True
+        go.Scatter(x=df_regen_30d["date"], y=df_regen_30d["vorregen_14d"], name="14-Tage-Regensumme (mm)",
+                   line=dict(color="#1e3a8a", width=2.5)),
+        row=1, col=1, secondary_y=True
     )
+
+    df_p = pegel_info["df"]
+    if not df_p.empty:
+        fig.add_trace(
+            go.Scatter(x=df_p["zeit"], y=df_p["wert_cm"], name="Pegel (cm)",
+                       line=dict(color="#0d9488", width=2), fill="tozeroy", fillcolor="rgba(13,148,136,0.12)"),
+            row=2, col=1
+        )
+        if pegel_info["mittel_30d"] is not None:
+            fig.add_hline(
+                y=pegel_info["mittel_30d"], line_dash="dash", line_color="#64748b",
+                annotation_text=f"30d-Mittel ({pegel_info['mittel_30d']:.0f} cm)",
+                annotation_position="top left", row=2, col=1
+            )
+
+    fig.update_yaxes(title_text="Regen (mm)", row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="14d-Summe (mm)", row=1, col=1, secondary_y=True)
+    fig.update_yaxes(title_text="Pegel (cm)", range=[20, None], autorange="max", row=2, col=1)
     fig.update_layout(
-        title=titel,
-        margin=dict(l=10, r=10, t=55, b=10),
-        height=240,
-        width=420,
+        height=440,
+        margin=dict(l=50, r=50, t=50, b=25),
         template="plotly_white",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0)
     )
     return fig.to_html(full_html=False, include_plotlyjs="cdn")
 
 
-def status_ampel(vorregen_14d: float):
-    if vorregen_14d < 15:
-        return "Trocken / Geringe Bodensättigung", "orange"
-    elif vorregen_14d <= 50:
-        return "Normaler Wasserhaushalt", "green"
-    else:
-        return "Hohe Bodensättigung / Schneller Abfluss", "red"
+print("1. Lade DWD-Niederschlag & Verdunstung...")
+df_eb_all = lade_dwd_tagesregen("02732")
+df_sol_all = lade_dwd_tagesregen("02323")
+df_verd = lade_dwd_verdunstung("03348")
 
-
-print("1. Lade DWD-Niederschlagsdaten (Einbeck, Moringen & Solling/Bevern)...")
-df_einbeck = lade_dwd_tagesregen("02732").tail(60).copy()
-df_solling = lade_dwd_tagesregen("02323").tail(60).copy()
-
-for d in (df_einbeck, df_solling):
+for d in (df_eb_all, df_sol_all):
     d["vorregen_14d"] = d["regen_mm"].rolling(window=14, min_periods=1).sum()
 
-print("2. Lade Live-Pegelstände vom NLWKN (Oldendorf, Leineturm, Salzderhelden)...")
-pegel_ilme = lade_nlwkn_pegel(472)          # Ilme: Markoldendorf
-pegel_leine = lade_nlwkn_pegel(400)         # Leine: Leineturm
-pegel_salzderhelden = lade_nlwkn_pegel(639) # Speicher Salzderhelden
+speicher_eb = berechne_quellenspeicher(df_eb_all, df_verd)
+speicher_sol = berechne_quellenspeicher(df_sol_all, df_verd)
 
-# Kennzahlen vorbereiten
-datum_eb = df_einbeck["date"].max().strftime("%d.%m.%Y")
-regen_eb = df_einbeck["regen_mm"].iloc[-1]
-vorregen_eb = df_einbeck["vorregen_14d"].iloc[-1]
-status_eb, farbe_eb = status_ampel(vorregen_eb)
+df_eb_30 = df_eb_all.tail(30).copy()
+df_sol_30 = df_sol_all.tail(30).copy()
 
-datum_sol = df_solling["date"].max().strftime("%d.%m.%Y")
-regen_sol = df_solling["regen_mm"].iloc[-1]
-vorregen_sol = df_solling["vorregen_14d"].iloc[-1]
-status_sol, farbe_sol = status_ampel(vorregen_sol)
+print("2. Lade 30-Tage-Pegelverläufe vom NLWKN...")
+pegel_ilme = lade_nlwkn_pegel_30d(472, pat_id=1)   # Oldendorf Wasserstand (cm)
+pegel_leine = lade_nlwkn_pegel_30d(400, pat_id=1)  # Leineturm Wasserstand (cm)
+pegel_salz = lade_nlwkn_pegel_30d(639, pat_id=2)   # Salzderhelden Durchfluss (m³/s)
 
-chart_einbeck = erstelle_regen_chart(df_einbeck, f"Niederschlag Einbeck-Greene (bis {datum_eb})")
-chart_solling = erstelle_regen_chart(df_solling, f"Niederschlag Solling / Bevern (bis {datum_sol})")
+datum_eb = df_eb_30["date"].max().strftime("%d.%m.%Y")
+regen_eb, vorregen_eb = df_eb_30["regen_mm"].iloc[-1], df_eb_30["vorregen_14d"].iloc[-1]
+bew_eb = bewerte_boden_und_regen(vorregen_eb, regen_eb)
 
-print("3. Erstelle interaktive Karte mit 3 Ebenen...")
-esri_basis = "https://" + "server" + "://"
+datum_sol = df_sol_30["date"].max().strftime("%d.%m.%Y")
+regen_sol, vorregen_sol = df_sol_30["regen_mm"].iloc[-1], df_sol_30["vorregen_14d"].iloc[-1]
+bew_sol = bewerte_boden_und_regen(vorregen_sol, regen_sol)
 
-karte = folium.Map(location=[51.815, 9.885], zoom_start=12, tiles=None, control_scale=True)
+print("3. Erstelle 30-Tage-Diagramme & Orientierungskarte...")
+chart_ilme = erstelle_30d_diagramm(df_sol_30, "Ilme", pegel_ilme)
+# chart_krummes = erstelle_30d_diagramm(df_eb_30, "Krummes Wasser", None)
+chart_leine = erstelle_30d_diagramm(df_eb_30, "Leine", pegel_leine)
 
-folium.TileLayer(
-    tiles=esri_basis + "Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
-    attr="Tiles &copy; Esri",
-    name="1. Übersichtskarte (Hell & Ruhig)",
-    overlay=False,
-    control=True
-).add_to(karte)
+# Bewährte OpenTopoMap als Orientierungskarte unten
+topo_url = "https://" + "{s}" + ".tile.opentopomap.org/{z}/{x}/{y}.png"
+karte = folium.Map(location=[51.815, 9.885], zoom_start=13, tiles=topo_url, attr="OpenTopoMap (CC-BY-SA)")
 
-folium.TileLayer(
-    tiles=esri_basis + "World_Shaded_Relief/MapServer/tile/{z}/{y}/{x}",
-    attr="Tiles &copy; Esri",
-    name="2. Geländerelief (Solling & Leinetal)",
-    overlay=False,
-    control=True
-).add_to(karte)
-
-folium.TileLayer(
-    tiles="https://" + "{s}" + ".tile.opentopomap.org/{z}/{x}/{y}.png",
-    attr="OpenTopoMap (CC-BY-SA)",
-    name="3. Topografische Karte (Details)",
-    overlay=False,
-    control=True
-).add_to(karte)
-
-# Die drei Gewässer mit jeweils eigenen Daten & Pegeln
-gewaesser = [
-    {
-        "name": "Ilme (Pegel Markoldendorf & Solling-Einzugsgebiet)",
-        "coords": [51.8125, 9.8450],
-        "farbe": farbe_sol,
-        "beschreibung": "Entspringt im Solling. Abfluss wird maßgeblich durch Steigungsregen im Solling bestimmt.",
-        "kennzahlen": f"""
-            <b>Live-Pegel Oldendorf (NLWKN):</b> {pegel_ilme['wert']} (48h-Trend: {pegel_ilme['trend']}, Stand: {pegel_ilme['zeit']})<br>
-            <b>Solling-Status ({datum_sol}):</b> {status_sol}<br>
-            <b>Letzter Tagesregen Solling:</b> {regen_sol:.1f} mm | <b>14-Tage-Summe:</b> {vorregen_sol:.1f} mm
-        """,
-        "chart": chart_solling
-    },
-    {
-        "name": "Krummes Wasser (Einbecker Börde / Stadtgebiet)",
-        "coords": [51.8175, 9.8680],
-        "farbe": farbe_eb,
-        "beschreibung": "Kein öffentlicher NLWKN-Livepegel. Zustand wird über lokalen Börde-Niederschlag & Bodensättigung modelliert.",
-        "kennzahlen": f"""
-            <b>Börde-Status ({datum_eb}):</b> {status_eb}<br>
-            <b>Letzter Tagesregen Einbeck:</b> {regen_eb:.1f} mm | <b>14-Tage-Summe:</b> {vorregen_eb:.1f} mm<br>
-            <span style="color:#64748b; font-size:12px;">Referenz: DWD Einbeck-Greene (02732)</span>
-        """,
-        "chart": chart_einbeck
-    },
-    {
-        "name": "Leine & Speicher Salzderhelden",
-        "coords": [51.8015, 9.9350],
-        "farbe": "blue",
-        "beschreibung": "Überregionaler Hauptfluss & Hochwasserrückhaltebecken Salzderhelden (inkl. Ilme-Mündung).",
-        "kennzahlen": f"""
-            <b>Pegel Leineturm (NLWKN):</b> {pegel_leine['wert']} (48h-Trend: {pegel_leine['trend']})<br>
-            <b>Speicher Salzderhelden:</b> {pegel_salzderhelden['wert']} (Stand: {pegel_salzderhelden['zeit']})<br>
-            <b>Lokaler Regen Einbeck:</b> {regen_eb:.1f} mm | <b>14-Tage-Summe:</b> {vorregen_eb:.1f} mm
-        """,
-        "chart": chart_einbeck
-    }
+punkte = [
+    ("Ilme – NLWKN Pegel Markoldendorf", [51.8075, 9.8350], "blue"),
+    ("Krummes Wasser – Einbeck Zentrum (Börde)", [51.8305, 9.84], "green"),
+    ("Leine – Pegel Leineturm & Speicher Salzderhelden", [51.8015, 9.92], "cadetblue"),
+    ("DWD Station Einbeck-Greene (02732)", [51.8490, 9.9560], "gray")
 ]
+for name, coords, farbe in punkte:
+    folium.Marker(location=coords, tooltip=name, icon=folium.Icon(color=farbe, icon="info-sign")).add_to(karte)
 
-for g in gewaesser:
-    popup_inhalt = f"""
-    <div style="font-family: Arial, sans-serif; width: 440px;">
-        <h4 style="margin: 0 0 5px 0; color: #1e293b;">{g['name']}</h4>
-        <p style="margin: 0 0 8px 0; font-size: 13px; color: #475569;">{g['beschreibung']}</p>
-        <div style="background: #f1f5f9; padding: 8px; border-radius: 6px; font-size: 13px; margin-bottom: 8px;">
-            {g['kennzahlen']}
-        </div>
-        {g['chart']}
-    </div>
-    """
-    iframe = folium.IFrame(html=popup_inhalt, width=465, height=420)
-    popup = folium.Popup(iframe, max_width=470)
+karten_html = karte.get_root().render()
 
-    folium.Marker(
-        location=g["coords"],
-        popup=popup,
-        tooltip=f"Klicken für Details: {g['name']}",
-        icon=folium.Icon(color=g["farbe"], icon="tint", prefix="fa")
-    ).add_to(karte)
 
-folium.LayerControl(position="topright", collapsed=False).add_to(karte)
+def baue_regen_skala(vorregen: float, prozent: int, farbe: str) -> str:
+    return (
+        f"<div style='margin:6px 0 8px 0'>"
+        f"<div style='display:flex;justify-content:space-between;font-size:11px;color:#64748b;margin-bottom:2px'>"
+        f"<span>Trocken (&lt;15)</span><span>Normal (15–45 mm)</span><span>Nass (&gt;45)</span></div>"
+        f"<div style='background:#e2e8f0;height:8px;border-radius:4px;overflow:hidden'>"
+        f"<div style='background:{farbe};width:{prozent}%;height:100%'></div></div></div>"
+    )
+
+
+seite_inhalt = (
+    f"<div style='font-family:Segoe UI,Arial,sans-serif;max-width:1280px;margin:0 auto;padding:18px;color:#0f172a'>"
+    # Kopfbereich
+    f"<div style='display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid #e2e8f0;padding-bottom:10px;margin-bottom:18px;flex-wrap:wrap'>"
+    f"<h1 style='margin:0;font-size:22px'>Wasserhaushalt Region Einbeck – Ilme, Krummes Wasser &amp; Leine</h1>"
+    f"<span style='font-size:13px;color:#475569'>DWD-Wetterdaten bis {datum_eb} &bull; NLWKN-Livepegel ({pegel_ilme['zeit']})</span></div>"
+
+    # 1. Obere 3 Übersichtskacheln
+     f"<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:16px;margin-bottom:24px'>"
+    
+    # Kachel Ilme
+    f"<div style='background:#fff;border:1px solid #e2e8f0;border-left:6px solid {bew_sol['farbe']};border-radius:8px;padding:14px'>"
+    f"<div style='font-size:12px;font-weight:bold;color:#64748b'>1. ILME (ZULAUF AUS DEM SOLLING)</div>"
+    f"<div style='font-size:20px;font-weight:bold;margin:4px 0'>{pegel_ilme['wert']} <span style='font-size:13px;font-weight:normal;color:#334155'>{pegel_ilme['trend']}</span></div>"
+    f"<div style='font-size:12.5px;color:#475569;margin-bottom:8px'>{pegel_ilme['mittel_text']}</div>"
+    f"<div style='font-size:13px'><b>Bodenfeuchte (14d-Regen):</b> {vorregen_sol:.1f} mm &ndash; {bew_sol['status']}</div>"
+    f"{baue_regen_skala(vorregen_sol, bew_sol['prozent'], bew_sol['farbe'])}"
+    f"<div style='font-size:12.5px;background:#f8fafc;padding:7px;border-radius:5px;margin-top:6px'>"
+    f"<b>Grundwasser- &amp; Quellenspeicher (3 Mon.):</b> <span style='color:{speicher_sol['farbe']};font-weight:bold'>{speicher_sol['titel']}</span><br>"
+    f"<span style='color:#475569'>{speicher_sol['text']}</span></div></div>"
+
+    # Kachel Krummes Wasser
+    f"<div style='background:#fff;border:1px solid #e2e8f0;border-left:6px solid {bew_eb['farbe']};border-radius:8px;padding:14px'>"
+    f"<div style='font-size:12px;font-weight:bold;color:#64748b'>2. KRUMMES WASSER (EINBECKER BÖRDE)</div>"
+    f"<div style='font-size:18px;font-weight:bold;margin:6px 0'>{bew_eb['status']}</div>"
+    f"<div style='font-size:12.5px;color:#475569;margin-bottom:8px'>Kein öffentlicher Live-Pegel; Zustand über Börde-Wasserhaushalt</div>"
+    f"<div style='font-size:13px'><b>Bodenfeuchte (14d-Regen):</b> {vorregen_eb:.1f} mm (Letzter Tag: {regen_eb:.1f} mm)</div>"
+    f"{baue_regen_skala(vorregen_eb, bew_eb['prozent'], bew_eb['farbe'])}"
+    f"<div style='font-size:12.5px;background:#f8fafc;padding:7px;border-radius:5px;margin-top:6px'>"
+    f"<b>Grundwasser- &amp; Quellenspeicher (3 Mon.):</b> <span style='color:{speicher_eb['farbe']};font-weight:bold'>{speicher_eb['titel']}</span><br>"
+    f"<span style='color:#475569'>{speicher_eb['text']}</span></div></div>"
+
+    # Kachel Leine
+    f"<div style='background:#fff;border:1px solid #e2e8f0;border-left:6px solid #2563eb;border-radius:8px;padding:14px'>"
+    f"<div style='font-size:12px;font-weight:bold;color:#64748b'>3. LEINE &amp; SPEICHER SALZDERHELDEN</div>"
+    f"<div style='font-size:20px;font-weight:bold;margin:4px 0'>{pegel_leine['wert']} <span style='font-size:13px;font-weight:normal;color:#334155'>{pegel_leine['trend']}</span></div>"
+    f"<div style='font-size:12.5px;color:#475569;margin-bottom:8px'>{pegel_leine['mittel_text']}</div>"
+    f"<div style='font-size:13px'><b>Speicher Salzderhelden:</b> {pegel_salz['wert']} ({pegel_salz['trend']})</div>"
+    f"{baue_regen_skala(vorregen_eb, bew_eb['prozent'], '#2563eb')}"
+    f"<div style='font-size:12.5px;background:#f8fafc;padding:7px;border-radius:5px;margin-top:6px'>"
+    f"<b>Bedeutung:</b> Überregionaler Hauptvorfluter. Nimmt bei Salzderhelden das Wasser der Ilme auf.</div></div>"
+    f"</div>"
+
+    # 2. Mittlerer Bereich: Große 30-Tage-Diagramme mit Erklärung & Quellen
+    f"<h2 style='font-size:18px;margin:0 0 12px 0'>30-Tage-Verlauf: Niederschlag, Bodensättigung &amp; Basispegel</h2>"
+    f"<div style='display:grid;grid-template-columns:1fr;gap:20px;margin-bottom:24px'>"
+
+        f"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px'>"
+    f"<h3 style='margin:0 0 6px 0;font-size:16px'>Ilme – Solling-Regen &amp; Pegel Markoldendorf</h3>"
+    f"{chart_ilme}"
+    f"<div style='font-size:12px;color:#475569;background:#f8fafc;padding:8px;border-radius:5px;margin-top:6px'>"
+    f"<b>Lesehilfe:</b> Blaue Balken = Tagesregen (mm). Dunkelblaue Linie = 14-Tage-Regensumme. Grüne Kurve = Wasserstand im Vergleich zum 30d-Mittel (gestrichelt).<br>"
+    f"<b>Datenquellen:</b> Gemessen: DWD Bevern/Solling (02323) &amp; NLWKN Pegel Oldendorf (472). Berechnet: 14d-Summe &amp; 90d-Bilanz."
+    f"</div></div>"
+
+    f"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px'>"
+    f"<h3 style='margin:0 0 6px 0;font-size:16px'>Leine (Pegel Leineturm) &amp; Einbecker Börde</h3>"
+    f"{chart_leine}"
+    f"<div style='font-size:12px;color:#475569;background:#f8fafc;padding:8px;border-radius:5px;margin-top:6px'>"
+    f"<b>Lesehilfe:</b> Zeigt den lokalen Niederschlag in der Einbecker Börde im Vergleich zum Wasserstand der Leine vor Salzderhelden.<br>"
+    f"<b>Datenquellen:</b> Gemessen: DWD Einbeck-Greene (02732) &amp; NLWKN Pegel Leineturm (400). Berechnet: 14d-Summe &amp; 90d-Bilanz."
+    f"</div></div>"
+
+    f"</div>"
+    f"<h2 style='font-size:18px;margin:0 0 10px 0'>Räumliche Orientierung: Messstellen &amp; Gewässer</h2>"
+    f"</div>"
+)
+
+# Karte auf eine kompakte Höhe von 420px unterhalb der Diagramme setzen
+fertiges_html = karten_html.replace("<body>", "<body>\n" + seite_inhalt, 1)
+fertiges_html = fertiges_html.replace("height:100.0%;", "height:420px;max-width:1280px;margin:0 auto 30px auto;border-radius:8px;border:1px solid #cbd5e1;")
 
 ausgabe_datei = os.path.abspath("index.html")
-karte.save(ausgabe_datei)
-print(f"4. Fertig! Datei gespeichert unter: {ausgabe_datei}")
+with open(ausgabe_datei, "w", encoding="utf-8") as f:
+    f.write(fertiges_html)
 
+print(f"4. Fertig! Neues Dashboard gespeichert unter: {ausgabe_datei}")
 os.chdir(os.path.dirname(ausgabe_datei))
 server = HTTPServer(("127.0.0.1", 8000), SimpleHTTPRequestHandler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-
-lokale_adresse = "http://" + "127.0.0.1" + ":8000/index.html"
-webbrowser.open(lokale_adresse)
-input("Drücken Sie Enter im Terminal, um den lokalen Vorschau-Server wieder zu beenden...")
+webbrowser.open("http://" + "127.0.0.1" + ":8000/index.html")
+input("Enter drücken zum Beenden...")
