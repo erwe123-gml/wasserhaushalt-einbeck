@@ -401,7 +401,7 @@ fertiges_html = fertiges_html.replace("height:100.0%;", "height:420px;max-width:
 
 ausgabe_datei = os.path.abspath("index.html")
 ausgabe = "index.html"
-print(f"Fertig! '{ausgabe}' wurde erfolgreich erstellt.")
+print(f"Fertig! '{ausgabe_datei}' wurde erfolgreich erstellt.")
 
     # Lokale Vorschau nur starten, wenn wir NICHT auf GitHub Actions laufen
 if not os.environ.get("GITHUB_ACTIONS"):
