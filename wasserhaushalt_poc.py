@@ -400,6 +400,7 @@ fertiges_html = karten_html.replace("<body>", "<body>\n" + seite_inhalt, 1)
 fertiges_html = fertiges_html.replace("height:100.0%;", "height:420px;max-width:1280px;margin:0 auto 30px auto;border-radius:8px;border:1px solid #cbd5e1;")
 
 ausgabe_datei = os.path.abspath("index.html")
+ausgabe = "index.html"
 print(f"Fertig! '{ausgabe}' wurde erfolgreich erstellt.")
 
     # Lokale Vorschau nur starten, wenn wir NICHT auf GitHub Actions laufen
