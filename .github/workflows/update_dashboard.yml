@@ -29,7 +29,12 @@ jobs:
           pip install -r requirements.txt
 
       - name: Dashboard-Skript ausführen
-        run: python wasserhaushalt_poc.py
+        run: |
+          python wasserhaushalt_poc.py
+          ls -la
+          git status
+
+        
 
       - name: Aktualisierte index.html speichern (Commit & Push)
         run: |
