@@ -40,7 +40,7 @@ jobs:
         run: |
           git config --local user.email "41898282+github-actions[bot]@https://github.com"
           git config --local user.name "github-actions[bot]"
-          git add -f index.html
+          git add index.html pegel_archiv.csv
           if git diff --staged --quiet; then
             echo "Keine Änderungen an index.html erkannt."
           else
