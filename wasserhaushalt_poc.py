@@ -303,7 +303,7 @@ chart_leine = erstelle_30d_diagramm(df_eb_30, "Leine", pegel_leine)
 
 # Bewährte OpenTopoMap als Orientierungskarte unten
 topo_url = "https://" + "{s}" + ".tile.opentopomap.org/{z}/{x}/{y}.png"
-karte = folium.Map(location=[51.815, 9.885], zoom_start=13, tiles=topo_url, attr="OpenTopoMap (CC-BY-SA)")
+karte = folium.Map(location=[51.815, 9.885], zoom_start=13, tiles=topo_url, width="100%", height=640, attr="OpenTopoMap (CC-BY-SA)")
 
 punkte = [
     ("Ilme – NLWKN Pegel Markoldendorf", [51.8075, 9.8350], "blue"),
@@ -395,9 +395,29 @@ seite_inhalt = (
     f"</div>"
 )
 
-# Karte auf eine kompakte Höhe von 420px unterhalb der Diagramme setzen
-fertiges_html = karten_html.replace("<body>", "<body>\n" + seite_inhalt, 1)
-fertiges_html = fertiges_html.replace("height:100.0%;", "height:420px;max-width:1280px;margin:0 auto 30px auto;border-radius:8px;border:1px solid #cbd5e1;")
+# Karte auf eine kompakte Höhe von 340px unterhalb der Diagramme setzen
+mobile_css = """
+<style>
+  html, body {
+    max-width: 100%;
+    overflow-x: hidden;
+    margin: 0;
+    padding: 0;
+  }
+  .folium-map {
+    width: 92% !important;
+    max-width: 1240px !important;
+    height: 350px !important;
+    margin: 0 auto 40px auto !important;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    box-sizing: border-box;
+  }
+</style>
+"""
+
+fertiges_html = karten_html.replace("</head>", mobile_css + "\n</head>", 1)
+fertiges_html = fertiges_html.replace("<body>", "<body>\n" + seite_inhalt, 1)
 
 ausgabe_datei = os.path.abspath("index.html")
 ausgabe = "index.html"
