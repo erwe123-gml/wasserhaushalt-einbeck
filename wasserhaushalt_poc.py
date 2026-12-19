@@ -256,16 +256,29 @@ def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: di
                 annotation_position="top left", row=2, col=1
             )
 
-    fig.update_yaxes(title_text="Regen (mm)", row=1, col=1, secondary_y=False)
-    fig.update_yaxes(title_text="14d-Summe (mm)", row=1, col=1, secondary_y=True)
-    fig.update_yaxes(title_text="Pegel (cm)", range=y_range, row=2, col=1)
+    fig.update_yaxes(title_text="Regen (mm)", title_font=dict(size=11), tickfont=dict(size=10), fixedrange=True, row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="14d (mm)", title_font=dict(size=11), tickfont=dict(size=10), fixedrange=True, row=1, col=1, secondary_y=True)
+    fig.update_yaxes(title_text="Pegel (cm)", title_font=dict(size=11), tickfont=dict(size=10), range=y_range, fixedrange=True, row=2, col=1)
+    fig.update_xaxes(tickfont=dict(size=10), fixedrange=True)
+    for ann in fig.layout.annotations:
+        if ann.text in ("Niederschlag & Bodensättigung (30 Tage)", "Wasserstand / Pegelverlauf (30 Tage)"):
+            ann.font.size = 12
+    
     fig.update_layout(
         height=440,
-        margin=dict(l=50, r=50, t=50, b=25),
+        margin=dict(l=38, r=38, t=42, b=20),
         template="plotly_white",
-        legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="left", x=0)
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.05,
+            xanchor="left",
+            x=0,
+            font=dict(size=10),
+            itemwidth=30
+        )
     )
-    return fig.to_html(full_html=False, include_plotlyjs="cdn")
+    return fig.to_html(full_html=False, include_plotlyjs="cdn", config={"displayModeBar": False, "responsive": True})
 
 
 
