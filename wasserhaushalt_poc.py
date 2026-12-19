@@ -588,7 +588,6 @@ mobile_css = """
 
 fertiges_html = karten_html.replace("</head>", mobile_css + "\n</head>", 1)
 fertiges_html = fertiges_html.replace("<body>", "<body>\n" + seite_inhalt, 1)
-aktualisiere_pegel_archiv(pegel_ilme, pegel_leine, pegel_salz)
 
 def aktualisiere_pegel_archiv(pegel_ilme: dict, pegel_leine: dict, pegel_salz: dict, archiv_pfad: str = "pegel_archiv.csv") -> None:
     """Hängt neue Tagesmittelwerte der NLWKN-Pegel an eine lokale CSV-Datei an (ohne Duplikate)."""
@@ -619,6 +618,7 @@ def aktualisiere_pegel_archiv(pegel_ilme: dict, pegel_leine: dict, pegel_salz: d
 
     df_gesamt.to_csv(archiv_pfad, index=False)
     print(f"Pegel-Archiv '{archiv_pfad}' aktualisiert ({len(df_gesamt)} Tage gespeichert).")
+aktualisiere_pegel_archiv(pegel_ilme, pegel_leine, pegel_salz)
 
 ausgabe_datei = os.path.abspath("index.html")
 ausgabe = "index.html"
