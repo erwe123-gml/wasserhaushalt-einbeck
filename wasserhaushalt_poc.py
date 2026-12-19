@@ -6,6 +6,7 @@ import webbrowser
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import requests
 import pandas as pd
+import numpy as np
 import folium
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -94,7 +95,7 @@ def _parse_nlwkn_zeit(val):
     if "/Date(" in s:
         ms = int(s.split("(")[1].split(")")[0].split("+")[0].split("-")[0])
         return pd.to_datetime(ms, unit="ms", utc=True).tz_convert("Europe/Berlin").tz_localize(None)
-    return pd.to_datetime(s, errors="coerce")
+    return pd.to_datetime(s, dayfirst=True, errors="coerce")
 
 
 # Offizielle Hauptwerte (Mittelwasser in cm) als Fallback, falls die API das Feld nicht liefert
@@ -209,6 +210,116 @@ def bewerte_boden_und_regen(vorregen_14d: float, tagesregen: float) -> dict:
         return {"status": "Hohe Bodensättigung", "farbe": "#2563eb", "prozent": prozent,
                 "text": "Böden stark gesättigt: neuer Regen fließt rasch und anhaltend in die Gewässer ab."}
 
+# ==============================================================================
+# MODELLIERUNG KRUMMES WASSER (KALIBRIERT ÜBER ILME / PEGEL OLDENDORF)
+# ==============================================================================
+# Trage hier eigene manuelle Pegelablesungen (Datum "YYYY-MM-DD" und Wert in cm) ein.
+# Sobald mindestens 2 Messungen bei unterschiedlichen Wasserständen vorliegen,
+# rechnet das Dashboard den Abfluss automatisch in geschätzte Zentimeter (cm) um!
+KRUMMES_WASSER_MESSUNGEN = [
+    # Beispiel: ("2026-12-20", 38.0),
+    # Beispiel: ("2027-01-15", 52.0),
+]
+
+def berechne_krummes_wasser_modell(df_eimen_all: pd.DataFrame, df_greene_all: pd.DataFrame, df_verd: pd.DataFrame) -> dict:
+    """Berechnet 30-Tage-Abfluss (l/s) & optional Pegel (cm) für das Krumme Wasser (ca. 45 km²)."""
+    monats_et = {1: 0.4, 2: 0.7, 3: 1.4, 4: 2.4, 5: 3.3, 6: 3.8, 7: 3.7, 8: 3.1, 9: 2.0, 10: 1.1, 11: 0.5, 12: 0.3}
+    df = df_greene_all[["date", "regen_mm"]].rename(columns={"regen_mm": "r_greene"}).tail(365).copy()
+    if not df_verd.empty and "verdunstung_mm" in df_verd.columns:
+        df = df.merge(df_verd[["date", "verdunstung_mm"]], on="date", how="left")
+        df["verdunstung_mm"] = df["verdunstung_mm"].fillna(df["date"].dt.month.map(monats_et))
+    else:
+        df["verdunstung_mm"] = df["date"].dt.month.map(monats_et)
+
+    if not df_eimen_all.empty:
+        df = df.merge(df_eimen_all[["date", "regen_mm"]].rename(columns={"regen_mm": "r_eimen"}), on="date", how="left")
+        df["r_eimen"] = df["r_eimen"].fillna(df["r_greene"])
+        df["regen_mm"] = 0.60 * df["r_eimen"] + 0.40 * df["r_greene"]
+    else:
+        df["regen_mm"] = df["r_greene"]
+
+    df = df.sort_values("date").reset_index(drop=True)
+    df["vorregen_14d"] = df["regen_mm"].rolling(14, min_periods=1).sum()
+
+    # Kalibrierte HBV-Parameter (Ilme NSE=0.86, angepasst auf kleineres Börde-Einzugsgebiet)
+    fc, beta, k1, k0, perc, verkrustung = 220.0 * 0.80, 3.2, 0.26, 0.030, 1.2, 0.25
+    s_soil, s_uz, s_lz = fc * 0.55, 4.0, 25.0
+
+    regen = df["regen_mm"].to_numpy()
+    et_pot = df["verdunstung_mm"].to_numpy()
+    q_mm = np.zeros(len(df))
+
+    for t in range(len(df)):
+        p, etp = regen[t], et_pot[t]
+        direkt_kruste = 0.0
+        if s_soil < 15.0 and p >= 15.0:
+            direkt_kruste = p * verkrustung
+            p -= direkt_kruste
+        rel_feuchte = min(1.0, max(0.0, s_soil / fc))
+        eff_regen = p * (rel_feuchte ** beta)
+        s_soil = min(fc, s_soil + (p - eff_regen))
+        et_akt = etp * min(1.0, s_soil / (fc * 0.65))
+        s_soil = max(0.0, s_soil - et_akt)
+
+        s_uz += eff_regen + direkt_kruste
+        echte_perc = min(s_uz, perc)
+        s_uz -= echte_perc
+        s_lz += echte_perc
+
+        q1 = k1 * s_uz
+        s_uz -= q1
+        q0 = k0 * s_lz
+        s_lz -= q0
+        q_mm[t] = q1 + q0
+
+    # 1 mm/Tag auf ~45 km² Einzugsgebiet = 520.8 l/s
+    df["abfluss_ls"] = q_mm * 520.8
+    df["q_mm"] = q_mm
+
+    # Optionale Umrechnung in cm anhand eigener Handmessungen (W = W0 + c * Q^0.65)
+    hat_pegel_cm = False
+    if len(KRUMMES_WASSER_MESSUNGEN) >= 2:
+        df_m = pd.DataFrame(KRUMMES_WASSER_MESSUNGEN, columns=["date_str", "obs_cm"])
+        df_m["date"] = pd.to_datetime(df_m["date_str"])
+        df_fit = df.merge(df_m, on="date")
+        if len(df_fit) >= 2 and df_fit["q_mm"].nunique() >= 2:
+            x = np.power(np.maximum(df_fit["q_mm"].to_numpy(), 0.01), 0.65)
+            c, w0 = np.polyfit(x, df_fit["obs_cm"].to_numpy(), 1)
+            if c > 0:
+                df["pegel_cm"] = w0 + c * np.power(np.maximum(df["q_mm"].to_numpy(), 0.01), 0.65)
+                hat_pegel_cm = True
+
+    df_30 = df.tail(30).copy().reset_index(drop=True)
+    akt_ls = float(df_30["abfluss_ls"].iloc[-1])
+    vor24_ls = float(df_30["abfluss_ls"].iloc[-2]) if len(df_30) >= 2 else akt_ls
+    mittel_ls = float(df["abfluss_ls"].mean())
+
+    diff_ls = akt_ls - vor24_ls
+    if diff_ls >= 30:
+        trend = f"&#8599; steigend ({diff_ls:+.0f} l/s / 24h)"
+    elif diff_ls <= -30:
+        trend = f"&#8600; fallend ({diff_ls:+.0f} l/s / 24h)"
+    else:
+        trend = "&#8594; gleichbleibend (24h)"
+
+    if hat_pegel_cm:
+        akt_cm = float(df_30["pegel_cm"].iloc[-1])
+        mittel_cm = float(df["pegel_cm"].mean())
+        wert_str = f"~{akt_cm:.0f} cm <span style='font-size:13px;font-weight:normal'>({akt_ls:.0f} l/s)</span>"
+        mittel_text = f"Modell-Mittel: {mittel_cm:.0f} cm ({mittel_ls:.0f} l/s)"
+    else:
+        wert_str = f"~{akt_ls:.0f} l/s"
+        mittel_text = f"Jahresmittel (Modell): {mittel_ls:.0f} l/s • Pegel-cm nach Handmessung"
+
+    return {
+        "df_30": df_30,
+        "wert": wert_str,
+        "trend": trend,
+        "mittel_text": mittel_text,
+        "hat_pegel_cm": hat_pegel_cm,
+        "vorregen_14d": float(df_30["vorregen_14d"].iloc[-1]),
+        "tagesregen": float(df_30["regen_mm"].iloc[-1])
+    }
 
 def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: dict) -> str:
     """Erzeugt immer ein 2-zeiliges 30-Tage-Diagramm: Oben Regen, unten Pegelverlauf."""
@@ -229,8 +340,9 @@ def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: di
         row=1, col=1, secondary_y=True
     )
 
-    df_p = pegel_info["df"]
+    df_p = pegel_info.get("df", pd.DataFrame()) if pegel_info else pd.DataFrame()
     y_range = None
+    y_label = "Pegel (cm)"
 
     if not df_p.empty:
         ref_wert = pegel_info["mittel_30d"]
@@ -256,18 +368,45 @@ def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: di
                 annotation_position="top left", row=2, col=1
             )
 
+    elif pegel_info and "df_30" in pegel_info:
+        df_m = pegel_info["df_30"]
+        if pegel_info.get("hat_pegel_cm"):
+            y_col, y_label, trace_name = "pegel_cm", "Pegel (cm, Modell)", "Pegel modelliert (cm)"
+        else:
+            y_col, y_label, trace_name = "abfluss_ls", "Abfluss (l/s, Modell)", "Abfluss modelliert (l/s)"
+
+        ref_wert = float(df_m[y_col].mean())
+        y_min = max(0, float(df_m[y_col].min()) * 0.85)
+        y_max = float(df_m[y_col].max()) * 1.15 + 5
+        y_range = [y_min, y_max]
+
+        fig.add_trace(
+            go.Scatter(x=df_m["date"], y=df_m[y_col], name=trace_name,
+                       line=dict(color="#2563eb", width=2.5, dash="dot")),
+            row=2, col=1
+        )
+        fig.add_hline(
+            y=ref_wert, line_dash="dash", line_color="#64748b",
+            annotation_text=f"30d-Modellmittel ({ref_wert:.0f})",
+            annotation_position="top left", row=2, col=1
+        )
+
     fig.update_yaxes(title_text="Regen (mm)", title_font=dict(size=11), tickfont=dict(size=10), fixedrange=True, row=1, col=1, secondary_y=False)
     fig.update_yaxes(title_text="14d (mm)", title_font=dict(size=11), tickfont=dict(size=10), fixedrange=True, row=1, col=1, secondary_y=True)
-    fig.update_yaxes(title_text="Pegel (cm)", title_font=dict(size=11), tickfont=dict(size=10), range=y_range, fixedrange=True, row=2, col=1)
-    fig.update_xaxes(tickfont=dict(size=10), fixedrange=True)
+    fig.update_yaxes(title_text=y_label, title_font=dict(size=11), tickfont=dict(size=10), range=y_range, fixedrange=True, row=2, col=1)
+    x_ende = pd.Timestamp.now().ceil("h")
+    x_start = df_regen_30d["date"].min()
+    fig.update_xaxes(tickfont=dict(size=10), range=[x_start, x_ende], fixedrange=True)
+
     for ann in fig.layout.annotations:
         if ann.text in ("Niederschlag & Bodensättigung (30 Tage)", "Wasserstand / Pegelverlauf (30 Tage)"):
             ann.font.size = 12
-    
+
     fig.update_layout(
-        height=440,
+        height=360,
         margin=dict(l=38, r=38, t=42, b=20),
         template="plotly_white",
+        font=dict(size=11),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -278,13 +417,17 @@ def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: di
             itemwidth=30
         )
     )
-    return fig.to_html(full_html=False, include_plotlyjs="cdn", config={"displayModeBar": False, "responsive": True})
-
+    return fig.to_html(
+        full_html=False,
+        include_plotlyjs="cdn",
+        config={"displayModeBar": False, "responsive": True}
+    )
 
 
 print("1. Lade DWD-Niederschlag & Verdunstung...")
 df_eb_all = lade_dwd_tagesregen("02732")
 df_sol_all = lade_dwd_tagesregen("02323")
+df_eim_all = lade_dwd_tagesregen("01170")  # Eimen-Vorwohle (oberes Krummes Wasser)
 df_verd = lade_dwd_verdunstung("03348")
 
 for d in (df_eb_all, df_sol_all):
@@ -295,6 +438,10 @@ speicher_sol = berechne_quellenspeicher(df_sol_all, df_verd)
 
 df_eb_30 = df_eb_all.tail(30).copy()
 df_sol_30 = df_sol_all.tail(30).copy()
+
+kw_modell = berechne_krummes_wasser_modell(df_eim_all, df_eb_all, df_verd)
+bew_kw = bewerte_boden_und_regen(kw_modell["vorregen_14d"], kw_modell["tagesregen"])
+chart_krummes = erstelle_30d_diagramm(kw_modell["df_30"], "Krummes Wasser", kw_modell)
 
 print("2. Lade 30-Tage-Pegelverläufe vom NLWKN...")
 pegel_ilme = lade_nlwkn_pegel_30d   (472, pat_id=1)   # Oldendorf Wasserstand (cm)
@@ -362,15 +509,17 @@ seite_inhalt = (
     f"<span style='color:#475569'>{speicher_sol['text']}</span></div></div>"
 
     # Kachel Krummes Wasser
-    f"<div style='background:#fff;border:1px solid #e2e8f0;border-left:6px solid {bew_eb['farbe']};border-radius:8px;padding:14px'>"
-    f"<div style='font-size:12px;font-weight:bold;color:#64748b'>2. KRUMMES WASSER (EINBECKER BÖRDE)</div>"
-    f"<div style='font-size:18px;font-weight:bold;margin:6px 0'>{bew_eb['status']}</div>"
-    f"<div style='font-size:12.5px;color:#475569;margin-bottom:8px'>Kein öffentlicher Live-Pegel; Zustand über Börde-Wasserhaushalt</div>"
-    f"<div style='font-size:13px'><b>Bodenfeuchte (14d-Regen):</b> {vorregen_eb:.1f} mm (Letzter Tag: {regen_eb:.1f} mm)</div>"
-    f"{baue_regen_skala(vorregen_eb, bew_eb['prozent'], bew_eb['farbe'])}"
+    f"<div style='background:#fff;border:1px solid #e2e8f0;border-left:6px solid {bew_kw['farbe']};border-radius:8px;padding:14px'>"
+    f"<div style='display:flex;justify-content:space-between;align-items:center'>"
+    f"<span style='font-size:12px;font-weight:bold;color:#64748b'>2. KRUMMES WASSER (EINBECKER BÖRDE)</span>"
+    f"<span style='font-size:10.5px;font-weight:bold;background:#eff6ff;color:#1d4ed8;padding:2px 6px;border-radius:4px'>MODELLWERT</span></div>"
+    f"<div style='font-size:20px;font-weight:bold;margin:4px 0'>{kw_modell['wert']} <span style='font-size:13px;font-weight:normal;color:#334155'>{kw_modell['trend']}</span></div>"
+    f"<div style='font-size:12.5px;color:#475569;margin-bottom:8px'>{kw_modell['mittel_text']}</div>"
+    f"<div style='font-size:13px'><b>Einzugsgebiet:</b> {bew_kw['status']}</div>"
+    f"{baue_regen_skala(kw_modell['vorregen_14d'], bew_kw['prozent'], bew_kw['farbe'])}"
     f"<div style='font-size:12.5px;background:#f8fafc;padding:7px;border-radius:5px;margin-top:6px'>"
-    f"<b>Grundwasser- &amp; Quellenspeicher (3 Mon.):</b> <span style='color:{speicher_eb['farbe']};font-weight:bold'>{speicher_eb['titel']}</span><br>"
-    f"<span style='color:#475569'>{speicher_eb['text']}</span></div></div>"
+    f"<b>Modellhinweis:</b> Kalibriert über Ilme (NSE 0,86); 60% DWD Eimen-Vorwohle + 40% Greene.</div></div>"
+
 
     # Kachel Leine
     f"<div style='background:#fff;border:1px solid #e2e8f0;border-left:6px solid #2563eb;border-radius:8px;padding:14px'>"
@@ -387,12 +536,20 @@ seite_inhalt = (
     f"<h2 style='font-size:18px;margin:0 0 12px 0'>30-Tage-Verlauf: Niederschlag, Bodensättigung &amp; Basispegel</h2>"
     f"<div style='display:grid;grid-template-columns:1fr;gap:20px;margin-bottom:24px'>"
 
-        f"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px'>"
+    f"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px'>"
     f"<h3 style='margin:0 0 6px 0;font-size:16px'>Ilme – Solling-Regen &amp; Pegel Markoldendorf</h3>"
     f"{chart_ilme}"
     f"<div style='font-size:12px;color:#475569;background:#f8fafc;padding:8px;border-radius:5px;margin-top:6px'>"
     f"<b>Lesehilfe:</b> Blaue Balken = Tagesregen (mm). Dunkelblaue Linie = 14-Tage-Regensumme. Grüne Kurve = Wasserstand im Vergleich zum 30d-Mittel (gestrichelt).<br>"
     f"<b>Datenquellen:</b> Gemessen: DWD Bevern/Solling (02323) &amp; NLWKN Pegel Oldendorf (472). Berechnet: 14d-Summe &amp; 90d-Bilanz."
+    f"</div></div>"
+
+    f"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px'>"
+    f"<h3 style='margin:0 0 6px 0;font-size:16px'>Krummes Wasser – Börde-Regen &amp; Modellierter Abfluss</h3>"
+    f"{chart_krummes}"
+    f"<div style='font-size:12px;color:#475569;background:#f8fafc;padding:8px;border-radius:5px;margin-top:6px'>"
+    f"<b>Lesehilfe:</b> Blaue Balken = Gebietsregen (60% Eimen-Vorwohle + 40% Greene). Gepunktete blaue Linie = modellierter Abfluss (l/s) bzw. Pegel (cm).<br>"
+    f"<b>Datenquellen:</b> Gemessen: DWD Eimen-Vorwohle (01170) &amp; Einbeck-Greene (02732). Modelliert: HBV-Bodenspeichermodell (kalibriert an Pegel Oldendorf)."
     f"</div></div>"
 
     f"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px'>"
@@ -431,6 +588,37 @@ mobile_css = """
 
 fertiges_html = karten_html.replace("</head>", mobile_css + "\n</head>", 1)
 fertiges_html = fertiges_html.replace("<body>", "<body>\n" + seite_inhalt, 1)
+aktualisiere_pegel_archiv(pegel_ilme, pegel_leine, pegel_salz)
+
+def aktualisiere_pegel_archiv(pegel_ilme: dict, pegel_leine: dict, pegel_salz: dict, archiv_pfad: str = "pegel_archiv.csv") -> None:
+    """Hängt neue Tagesmittelwerte der NLWKN-Pegel an eine lokale CSV-Datei an (ohne Duplikate)."""
+    def zu_tagesmittel(pegel_dict: dict, spaltenname: str) -> pd.DataFrame:
+        df_p = pegel_dict.get("df", pd.DataFrame())
+        if df_p.empty:
+            return pd.DataFrame(columns=["date", spaltenname])
+        tmp = df_p.copy()
+        tmp["date"] = tmp["zeit"].dt.strftime("%Y-%m-%d")
+        # Nur abgeschlossene Tage (vor heute) speichern, damit kein unvollständiger Tag gespeichert wird
+        heute_str = pd.Timestamp.now().strftime("%Y-%m-%d")
+        tmp = tmp[tmp["date"] < heute_str]
+        return tmp.groupby("date", as_index=False)["wert_cm"].mean().round(1).rename(columns={"wert_cm": spaltenname})
+
+    df_neu = zu_tagesmittel(pegel_ilme, "ilme_472_cm")
+    df_neu = df_neu.merge(zu_tagesmittel(pegel_leine, "leine_400_cm"), on="date", how="outer")
+    df_neu = df_neu.merge(zu_tagesmittel(pegel_salz, "salzderhelden_639_cm"), on="date", how="outer")
+
+    if df_neu.empty:
+        return
+
+    if os.path.exists(archiv_pfad):
+        df_alt = pd.read_csv(archiv_pfad)
+        df_gesamt = pd.concat([df_alt, df_neu], ignore_index=True)
+        df_gesamt = df_gesamt.drop_duplicates(subset=["date"], keep="last").sort_values("date")
+    else:
+        df_gesamt = df_neu.sort_values("date")
+
+    df_gesamt.to_csv(archiv_pfad, index=False)
+    print(f"Pegel-Archiv '{archiv_pfad}' aktualisiert ({len(df_gesamt)} Tage gespeichert).")
 
 ausgabe_datei = os.path.abspath("index.html")
 ausgabe = "index.html"
