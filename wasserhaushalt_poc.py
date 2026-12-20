@@ -217,7 +217,7 @@ def bewerte_boden_und_regen(vorregen_14d: float, tagesregen: float) -> dict:
 # Sobald mindestens 2 Messungen bei unterschiedlichen Wasserständen vorliegen,
 # rechnet das Dashboard den Abfluss automatisch in geschätzte Zentimeter (cm) um!
 KRUMMES_WASSER_MESSUNGEN = [
-    # Beispiel: ("2026-12-20", 38.0),
+    # Beispiel: ("2026-12-20", 19.0),
     # Beispiel: ("2027-01-15", 52.0),
 ]
 
