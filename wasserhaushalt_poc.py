@@ -217,12 +217,19 @@ def bewerte_boden_und_regen(vorregen_14d: float, tagesregen: float) -> dict:
 # Sobald mindestens 2 Messungen bei unterschiedlichen Wasserständen vorliegen,
 # rechnet das Dashboard den Abfluss automatisch in geschätzte Zentimeter (cm) um!
 KRUMMES_WASSER_MESSUNGEN = [
-    # Beispiel: ("2026-12-20", 19.0),
+    # Beispiel: ("2026-12-20", 38.0),
     # Beispiel: ("2027-01-15", 52.0),
 ]
 
-def berechne_krummes_wasser_modell(df_eimen_all: pd.DataFrame, df_greene_all: pd.DataFrame, df_verd: pd.DataFrame) -> dict:
-    """Berechnet 30-Tage-Abfluss (l/s) & optional Pegel (cm) für das Krumme Wasser (ca. 45 km²)."""
+# Einzugsgebietsflächen aus GIS-Abgrenzung (km²)
+EZG_FLAECHE_ILME_KM2 = 150.0
+EZG_FLAECHE_KRUMMES_WASSER_KM2 = 63.0
+
+
+def berechne_krummes_wasser_modell(
+    df_eimen_all: pd.DataFrame, df_greene_all: pd.DataFrame, df_verd: pd.DataFrame
+) -> dict:
+    """Berechnet 30-Tage-Abfluss (l/s) & optional Pegel (cm) für das Krumme Wasser (63 km²)."""
     monats_et = {1: 0.4, 2: 0.7, 3: 1.4, 4: 2.4, 5: 3.3, 6: 3.8, 7: 3.7, 8: 3.1, 9: 2.0, 10: 1.1, 11: 0.5, 12: 0.3}
     df = df_greene_all[["date", "regen_mm"]].rename(columns={"regen_mm": "r_greene"}).tail(365).copy()
     if not df_verd.empty and "verdunstung_mm" in df_verd.columns:
@@ -272,8 +279,9 @@ def berechne_krummes_wasser_modell(df_eimen_all: pd.DataFrame, df_greene_all: pd
         s_lz -= q0
         q_mm[t] = q1 + q0
 
-    # 1 mm/Tag auf ~45 km² Einzugsgebiet = 520.8 l/s
-    df["abfluss_ls"] = q_mm * 520.8
+        # 1 mm/Tag auf 63 km² Einzugsgebiet = (63 * 1000) / 86.4 = 729.17 l/s
+    faktor_ls = (EZG_FLAECHE_KRUMMES_WASSER_KM2 * 1000.0) / 86.4
+    df["abfluss_ls"] = q_mm * faktor_ls
     df["q_mm"] = q_mm
 
     # Optionale Umrechnung in cm anhand eigener Handmessungen (W = W0 + c * Q^0.65)
@@ -288,6 +296,21 @@ def berechne_krummes_wasser_modell(df_eimen_all: pd.DataFrame, df_greene_all: pd
             if c > 0:
                 df["pegel_cm"] = w0 + c * np.power(np.maximum(df["q_mm"].to_numpy(), 0.01), 0.65)
                 hat_pegel_cm = True
+
+    df_30 = df.tail(30).copy().reset_index(drop=True)
+    akt_ls = float(df_30["abfluss_ls"].iloc[-1])
+    vor24_ls = float(df_30["abfluss_ls"].iloc[-2]) if len(df_30) >= 2 else akt_ls
+    mittel_ls = float(df["abfluss_ls"].mean())
+
+    diff_ls = akt_ls - vor24_ls
+    trend_schwelle = 42  # Skaliert von 30 l/s (45 km²) auf 63 km²
+    if diff_ls >= trend_schwelle:
+        trend = f"↗ steigend ({diff_ls:+.0f} l/s / 24h)"
+    elif diff_ls <= -trend_schwelle:
+        trend = f"↘ fallend ({diff_ls:+.0f} l/s / 24h)"
+    else:
+        trend = "→ gleichbleibend (24h)"
+
 
     df_30 = df.tail(30).copy().reset_index(drop=True)
     akt_ls = float(df_30["abfluss_ls"].iloc[-1])
@@ -404,7 +427,7 @@ def erstelle_30d_diagramm(df_regen_30d: pd.DataFrame, titel: str, pegel_info: di
 
     fig.update_layout(
         height=360,
-        margin=dict(l=38, r=38, t=42, b=20),
+        margin=dict(l=30, r=30, t=42, b=20),
         template="plotly_white",
         font=dict(size=11),
         legend=dict(
@@ -463,16 +486,115 @@ chart_leine = erstelle_30d_diagramm(df_eb_30, "Leine", pegel_leine)
 
 # Bewährte OpenTopoMap als Orientierungskarte unten
 topo_url = "https://" + "{s}" + ".tile.opentopomap.org/{z}/{x}/{y}.png"
-karte = folium.Map(location=[51.815, 9.885], zoom_start=13, tiles=topo_url, width="100%", height=640, attr="OpenTopoMap (CC-BY-SA)")
+karte = folium.Map(
+    location=[51.835, 9.8],
+    zoom_start=11,
+    tiles=topo_url,
+    width="100%",
+    height=640,
+    attr="OpenTopoMap (CC-BY-SA)",
+)
 
-punkte = [
-    ("Ilme – NLWKN Pegel Markoldendorf", [51.8075, 9.8350], "blue"),
-    ("Krummes Wasser – Einbeck Zentrum (Börde)", [51.8305, 9.84], "green"),
-    ("Leine – Pegel Leineturm & Speicher Salzderhelden", [51.8015, 9.92], "cadetblue"),
-    ("DWD Station Einbeck-Greene (02732)", [51.8490, 9.9560], "gray")
+# 1. Layer-Gruppen anlegen (hilft später auch für die Einzugsgebiete)
+gruppe_pegel = folium.FeatureGroup(name="Pegel & Messstellen (Gewässer)")
+gruppe_dwd = folium.FeatureGroup(name="DWD Wetterstationen (Regen)")
+# gruppe_ezg = folium.FeatureGroup(name="Watershed (area)")
+
+# 2. Pegel-Marker definieren: (Name, [Lat, Lon], Farbe, Info-Text)
+pegel_punkte = [
+    (
+        "Ilme – NLWKN Pegel Oldendorf (472)",
+        [51.81199, 9.77234],
+        "blue",
+        "Gemessener Referenzpegel der Ilme (Solling-Zulauf).",
+    ),
+    (
+        "Krummes Wasser – Lattenpegel / Modellpunkt",
+        [51.84467, 9.84693],
+        "blue",
+        "Modellierter Abfluss (HBV) & manueller Lattenpegel.",
+    ),
+    (
+        "Leine – NLWKN Pegel Leineturm (400)",
+        [51.797512, 9.918423],
+        "blue",
+        "Gemessener Hauptvorfluter vor Speicher Salzderhelden.",
+    ),
 ]
-for name, coords, farbe in punkte:
-    folium.Marker(location=coords, tooltip=name, icon=folium.Icon(color=farbe, icon="info-sign")).add_to(karte)
+
+for name, coords, farbe, beschreibung in pegel_punkte:
+    folium.Marker(
+        location=coords,
+        tooltip=name,
+        popup=folium.Popup(f"<b>{name}</b><br>{beschreibung}", max_width=240),
+        icon=folium.Icon(color=farbe, icon="tint", prefix="fa"),
+    ).add_to(gruppe_pegel)
+
+# 3. DWD-Stationen definieren: (Name, [Lat, Lon], Info-Text)
+dwd_punkte = [
+    (
+        "DWD Einbeck-Greene (02732)",
+        [51.8619, 9.9395],
+        "Tagesniederschlag Einbecker Börde (40% Gewicht Krummes Wasser).",
+    ),
+    (
+        "DWD Eimen-Vorwohle (01170)",
+        [51.8873, 9.728],
+        "Tagesniederschlag oberes Einzugsgebiet (60% Gewicht Krummes Wasser).",
+    ),
+    (
+        "DWD Bevern / Solling (02323)",
+        [51.8529, 9.4953],
+        "Tagesniederschlag Solling-Hochlagen (Ilme-Einzugsgebiet).",
+    ),
+]
+
+for name, coords, beschreibung in dwd_punkte:
+    folium.Marker(
+        location=coords,
+        tooltip=name,
+        popup=folium.Popup(f"<b>{name}</b><br>{beschreibung}", max_width=240),
+        icon=folium.Icon(color="gray", icon="cloud", prefix="fa"),
+    ).add_to(gruppe_dwd)
+
+# 3b. Einzugsgebiete (GeoJSON-Polygone) laden und einfärben
+gruppe_ezg = folium.FeatureGroup(name="Einzugsgebiete (Wasserscheiden)")
+
+einzugsgebiete = [
+    (
+        "geo/watershed_ilme.json",
+        "Einzugsgebiet Ilme (Pegel Oldendorf)",
+        "#2563eb",  # Blau
+    ),
+    (
+        "geo/watershed_krummes.json",
+        "Einzugsgebiet Krummes Wasser (Kuventhal)",
+        "#2563eb",  # Blau
+    ),
+]
+
+for pfad, titel, hex_farbe in einzugsgebiete:
+    if os.path.exists(pfad):
+        folium.GeoJson(
+            pfad,
+            name=titel,
+            tooltip=titel,
+            style_function=lambda feature, f=hex_farbe: {
+                "fillColor": f,
+                "color": f,
+                "weight": 2.5,
+                "opacity": 0.75,
+                "fillOpacity": 0.1,
+            },
+        ).add_to(gruppe_ezg)
+    else:
+        print(f"Hinweis: GeoJSON-Datei nicht gefunden: {pfad}")
+
+# 4. Gruppen zur Karte hinzufügen & Layer-Auswahl aktivieren
+gruppe_ezg.add_to(karte)
+gruppe_pegel.add_to(karte)
+gruppe_dwd.add_to(karte)
+folium.LayerControl(collapsed=True).add_to(karte)
 
 karten_html = karte.get_root().render()
 
@@ -618,6 +740,7 @@ def aktualisiere_pegel_archiv(pegel_ilme: dict, pegel_leine: dict, pegel_salz: d
 
     df_gesamt.to_csv(archiv_pfad, index=False)
     print(f"Pegel-Archiv '{archiv_pfad}' aktualisiert ({len(df_gesamt)} Tage gespeichert).")
+
 aktualisiere_pegel_archiv(pegel_ilme, pegel_leine, pegel_salz)
 
 ausgabe_datei = os.path.abspath("index.html")
