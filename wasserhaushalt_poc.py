@@ -249,7 +249,7 @@ def berechne_krummes_wasser_modell(
     df["vorregen_14d"] = df["regen_mm"].rolling(14, min_periods=1).sum()
 
     # Kalibrierte HBV-Parameter (Ilme NSE=0.86, angepasst auf kleineres Börde-Einzugsgebiet)
-    fc, beta, k1, k0, perc, verkrustung = 220.0 * 0.80, 3.2, 0.26, 0.030, 1.2, 0.25
+    fc, beta, k1, k0, perc, verkrustung = 230.0 * 0.80, 3.8, 0.18, 0.038, 1.2, 0.05
     s_soil, s_uz, s_lz = fc * 0.55, 4.0, 25.0
 
     regen = df["regen_mm"].to_numpy()
@@ -259,9 +259,12 @@ def berechne_krummes_wasser_modell(
     for t in range(len(df)):
         p, etp = regen[t], et_pot[t]
         direkt_kruste = 0.0
-        if s_soil < 15.0 and p >= 15.0:
-            direkt_kruste = p * verkrustung
-            p -= direkt_kruste
+        direkt_kruste = 0.0
+        if p > 2.0:
+            direkt_kruste += p * 0.04
+        if s_soil < 35.0 and p >= 12.0:
+            direkt_kruste += p * verkrustung
+        p_boden = max(0.0, p - direkt_kruste)
         rel_feuchte = min(1.0, max(0.0, s_soil / fc))
         eff_regen = p * (rel_feuchte ** beta)
         s_soil = min(fc, s_soil + (p - eff_regen))
@@ -515,11 +518,17 @@ pegel_punkte = [
         "Modellierter Abfluss (HBV) & manueller Lattenpegel.",
     ),
     (
-        "Leine – NLWKN Pegel Leineturm (400)",
+        "Leine – Salzderhelden (639)",
         [51.797512, 9.918423],
         "blue",
         "Gemessener Hauptvorfluter vor Speicher Salzderhelden.",
     ),
+ (
+        "Leine – NLWKN Leineturm (400)",
+        [51.7062, 9.9645],
+        "blue",
+        "Gemessener Hauptvorfluter vor Speicher Salzderhelden.",
+    ),    
 ]
 
 for name, coords, farbe, beschreibung in pegel_punkte:
@@ -545,6 +554,16 @@ dwd_punkte = [
     (
         "DWD Bevern / Solling (02323)",
         [51.8529, 9.4953],
+        "Tagesniederschlag Bevern-Holzminden (Ilme-Einzugsgebiet).",
+    ),
+    (
+        "DWD Heinade (00923)",
+        [51.8122, 9.6175],
+        "Tagesniederschlag Solling-Hochlagen (Ilme-Einzugsgebiet).",
+    ),
+    (
+        "DWD Uslar (05180)",
+        [51.6544, 9.6481],
         "Tagesniederschlag Solling-Hochlagen (Ilme-Einzugsgebiet).",
     ),
 ]
